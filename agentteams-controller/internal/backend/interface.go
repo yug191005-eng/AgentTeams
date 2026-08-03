@@ -44,6 +44,7 @@ const (
 	BuiltinSandboxInstanceName        = "agentteams"
 	DefaultAuthTokenExpirationSeconds = int64(3600)
 	MinAuthTokenExpirationSeconds     = int64(600)
+	DefaultAuthTokenFile              = "/var/run/secrets/agentteams/token"
 )
 
 func NormalizeAuthTokenExpirationSeconds(seconds int64) int64 {
@@ -97,10 +98,10 @@ type ResourceRequirements struct {
 	MemoryLimit   string
 }
 
-// VolumeMount describes a host-to-container bind mount (Docker backend only;
-// K8s backend ignores this — use standard Pod volume specs instead).
+// VolumeMount describes a host path or named volume source mounted into a
+// container (Docker backend only; K8s ignores this).
 type VolumeMount struct {
-	HostPath      string
+	HostPath      string // Docker bind source: host path or named volume.
 	ContainerPath string
 	ReadOnly      bool
 }
@@ -169,10 +170,13 @@ type CreateRequest struct {
 	ControllerURL string `json:"-"`
 
 	// SA-based auth — ServiceAccountName is set on K8s Pods (projected token).
-	// AuthToken is the pre-issued SA token for Docker backend.
+	// AuthToken is the pre-issued SA token for Docker backend. When
+	// AuthTokenFile is set, Docker projects the token into that container path
+	// instead of exposing it through AGENTTEAMS_AUTH_TOKEN.
 	// AuthAudience is the projected token audience (K8s backend only; defaults to "agentteams-controller").
 	ServiceAccountName string `json:"-"`
 	AuthToken          string `json:"-"`
+	AuthTokenFile      string `json:"-"`
 	AuthAudience       string `json:"-"`
 	// AuthExpirationSeconds controls the projected ServiceAccount token TTL.
 	// Zero means DefaultAuthTokenExpirationSeconds; values below
@@ -194,8 +198,8 @@ type CreateRequest struct {
 
 	// Labels carries the full K8s label set for the Pod. Callers own the
 	// identity labels (`app`, `agentteams.io/worker` or `agentteams.io/manager`,
-	// `agentteams.io/controller`, `agentteams.io/role`, `agentteams.io/team` when
-	// applicable). The backend does NOT synthesize tenant/role defaults;
+	// `agentteams.io/controller`, `agentteams.io/role`). The backend does NOT
+	// synthesize tenant/role defaults;
 	// it only stamps `agentteams.io/runtime` from the resolved runtime value
 	// (the backend alone knows the post-resolution value after
 	// `ResolveRuntime`).
@@ -303,11 +307,6 @@ type WorkerResult struct {
 	// (e.g. container restart failure). Empty when the container is healthy
 	// or still starting.
 	Message string `json:"message,omitempty"`
-
-	// AppliedSpecHash is a legacy migration fallback read from the underlying
-	// sandbox resource's agentteams.io/last-applied-spec-hash annotation. New
-	// resources no longer write it; owning reconcilers prefer status.specHash.
-	AppliedSpecHash string `json:"applied_spec_hash,omitempty"`
 }
 
 // WorkerBackend defines the interface for worker lifecycle operations.
@@ -340,4 +339,10 @@ type WorkerBackend interface {
 
 	// Status returns the current status of a worker.
 	Status(ctx context.Context, name string) (*WorkerResult, error)
+}
+
+// AuthTokenProjector is implemented by backends that can replace a running
+// worker's file-projected ServiceAccount token without recreating it.
+type AuthTokenProjector interface {
+	ProjectAuthToken(ctx context.Context, name, token string) error
 }

@@ -3,8 +3,11 @@ package controller
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	v1beta1 "github.com/agentscope-ai/AgentTeams/agentteams-controller/api/v1beta1"
 	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/backend"
@@ -93,6 +96,30 @@ func TestValidateMemberDeploymentRejectsRemote(t *testing.T) {
 	}
 }
 
+func TestReconcileMemberInfraPreservesTeamStorageAccess(t *testing.T) {
+	prov := mocks.NewMockProvisioner()
+	state := &MemberState{}
+
+	_, err := ReconcileMemberInfra(context.Background(), MemberDeps{
+		Provisioner: prov,
+	}, MemberContext{
+		Name:                 "leader-cr",
+		RuntimeName:          "leader",
+		TeamName:             "team-a",
+		ExistingMatrixUserID: "@leader:localhost",
+		ExistingRoomID:       "!leader:localhost",
+	}, state)
+	if err != nil {
+		t.Fatalf("ReconcileMemberInfra: %v", err)
+	}
+	if len(prov.Calls.RefreshWorkerCredentials) != 1 {
+		t.Fatalf("RefreshWorkerCredentials calls=%d, want 1", len(prov.Calls.RefreshWorkerCredentials))
+	}
+	if got := prov.Calls.RefreshWorkerCredentials[0].TeamName; got != "team-a" {
+		t.Fatalf("RefreshWorkerCredentials team=%q, want team-a", got)
+	}
+}
+
 func TestResolveBackendForMember_NoBackendAvailable(t *testing.T) {
 	// An empty registry surfaces an error so callers can decide whether
 	// to skip container management or fail loudly.
@@ -128,6 +155,61 @@ func TestCreateMemberContainerAddsDockerHostGateway(t *testing.T) {
 	}
 	if got, want := req.ExtraHosts, []string{dockerHostInternalExtraHost}; !equalStringSlices(got, want) {
 		t.Fatalf("ExtraHosts=%v, want %v", got, want)
+	}
+}
+
+func TestCreateMemberContainerQwenPawWaitsForRuntimeConfig(t *testing.T) {
+	binDir := t.TempDir()
+	mcPath := filepath.Join(binDir, "mc")
+	mcScript := `#!/bin/sh
+if [ "$1" = "alias" ]; then
+	exit 0
+fi
+if [ "$1" = "stat" ] && [ "$2" = "local/bucket/agents/alice-runtime/runtime/runtime.yaml" ]; then
+	exit 0
+fi
+echo "Object does not exist" >&2
+exit 1
+`
+	if err := os.WriteFile(mcPath, []byte(mcScript), 0755); err != nil {
+		t.Fatalf("write fake mc: %v", err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("AGENTTEAMS_FS_ENDPOINT", "http://minio.test")
+
+	wb := mocks.NewMockWorkerBackend()
+	wb.NameOverride = "docker"
+	envBuilder := mocks.NewMockEnvBuilder()
+	envBuilder.BuildFn = func(workerName string, _ *service.WorkerProvisionResult) map[string]string {
+		return map[string]string{
+			"AGENTTEAMS_WORKER_NAME":    workerName,
+			"AGENTTEAMS_FS_ACCESS_KEY":  "access-key",
+			"AGENTTEAMS_FS_SECRET_KEY":  "secret-key",
+			"AGENTTEAMS_FS_BUCKET":      "bucket",
+			"AGENTTEAMS_STORAGE_PREFIX": "local/bucket",
+		}
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, err := createMemberContainer(ctx, MemberDeps{
+		Provisioner: mocks.NewMockProvisioner(),
+		EnvBuilder:  envBuilder,
+	}, MemberContext{
+		Name:        "alice",
+		RuntimeName: "alice-runtime",
+		Spec: v1beta1.WorkerSpec{
+			Image:   "qwenpaw:latest",
+			Runtime: backend.RuntimeQwenPaw,
+		},
+	}, &MemberState{
+		ProvResult: &service.WorkerProvisionResult{MatrixToken: "token"},
+	}, wb)
+	if err != nil {
+		t.Fatalf("createMemberContainer failed: %v", err)
+	}
+	if _, ok := wb.LastCreateReq(); !ok {
+		t.Fatal("expected backend Create to be called")
 	}
 }
 
@@ -203,26 +285,6 @@ func TestCreateMemberContainerPassesMemberRoleEnv(t *testing.T) {
 	}
 	if got := req.Env["AGENTTEAMS_WORKER_ROLE"]; got != "team_leader" {
 		t.Fatalf("AGENTTEAMS_WORKER_ROLE=%q, want team_leader", got)
-	}
-}
-
-func TestMemberRuntimeStalePrefersStatusSpecHashOverLegacySandboxAnnotation(t *testing.T) {
-	member := MemberContext{
-		Name:            "alice",
-		BackendRuntime:  v1beta1.BackendRuntimeSandbox,
-		AppliedSpecHash: "desired-hash",
-		CurrentSpecHash: "desired-hash",
-		SpecChanged:     false,
-	}
-	result := &backend.WorkerResult{
-		Name:            "alice",
-		Backend:         "sandbox",
-		Status:          backend.StatusRunning,
-		AppliedSpecHash: "legacy-old-hash",
-	}
-
-	if memberRuntimeStale(result, member, true) {
-		t.Fatal("status specHash should win over legacy annotation")
 	}
 }
 
@@ -494,30 +556,13 @@ func TestReconcileMemberConfigQwenPawWritesRuntimeConfigOnly(t *testing.T) {
 		},
 	}
 	member := MemberContext{
-		Name:              "worker-cr-a",
-		RuntimeName:       "worker-a",
-		Role:              RoleTeamWorker,
-		Generation:        7,
-		TeamName:          "demo-team",
-		TeamLeaderName:    "leader-runtime",
-		TeamRoomID:        "!team:matrix.local",
-		LeaderDMRoomID:    "!leader-dm:matrix.local",
-		TeamAdminName:     "admin",
-		TeamAdminMatrixID: "@admin:matrix.local",
+		Name:        "worker-cr-a",
+		RuntimeName: "worker-a",
+		Role:        RoleStandalone,
+		Generation:  7,
 		ModelProviderInfo: &gateway.ModelProviderInfo{
 			IntranetURL: "https://provider-aigw.example.com/default",
 		},
-		TeamMembers: []service.RuntimeConfigTeamMember{{
-			Name:         "leader",
-			RuntimeName:  "leader-runtime",
-			Role:         RoleTeamLeader.String(),
-			MatrixUserID: "@leader-runtime:matrix.local",
-		}, {
-			Name:         "worker-cr-a",
-			RuntimeName:  "worker-a",
-			Role:         RoleTeamWorker.String(),
-			MatrixUserID: "@worker-a:matrix.local",
-		}},
 		Spec: v1beta1.WorkerSpec{
 			Runtime: "qwenpaw",
 			Model:   "qwen-plus",
@@ -540,17 +585,14 @@ func TestReconcileMemberConfigQwenPawWritesRuntimeConfigOnly(t *testing.T) {
 	if req.MatrixUserID != "@worker-a:matrix.local" || req.PersonalRoomID != "!worker-dm:matrix.local" {
 		t.Fatalf("runtime config missing member room facts: %#v", req)
 	}
-	if req.TeamRoomID != "!team:matrix.local" || req.LeaderRuntimeName != "leader-runtime" || req.LeaderDMRoomID != "!leader-dm:matrix.local" {
-		t.Fatalf("runtime config missing team room facts: %#v", req)
-	}
 	if req.AIGatewayURL != "https://provider-aigw.example.com/default" {
 		t.Fatalf("runtime config ai gateway URL=%q", req.AIGatewayURL)
 	}
-	if len(req.TeamMembers) != 2 || req.TeamMembers[0].RuntimeName != "leader-runtime" || req.TeamMembers[1].RuntimeName != "worker-a" {
-		t.Fatalf("runtime config missing team roster: %#v", req.TeamMembers)
+	if req.TeamName != "" || req.TeamRoomID != "" || len(req.TeamMembers) != 0 {
+		t.Fatalf("Worker reconciliation must not inject Team-owned context: %#v", req)
 	}
 	if deployPkg, writeInline, deployConfig, pushSkills, _ := deployer.CallCounts(); deployPkg != 0 || writeInline != 0 || deployConfig != 0 || pushSkills != 0 {
-		t.Fatalf("qwenpaw must skip legacy deploy path, got package=%d inline=%d config=%d skills=%d",
+		t.Fatalf("qwenpaw must skip file-based deploy path, got package=%d inline=%d config=%d skills=%d",
 			deployPkg, writeInline, deployConfig, pushSkills)
 	}
 }
@@ -606,12 +648,12 @@ func TestReconcileMemberConfigEdgeWritesRemoteManagedRuntimeConfigOnly(t *testin
 		t.Fatalf("AIGatewayURL=%q", req.AIGatewayURL)
 	}
 	if deployPkg, writeInline, deployConfig, pushSkills, _ := deployer.CallCounts(); deployPkg != 0 || writeInline != 0 || deployConfig != 0 || pushSkills != 0 {
-		t.Fatalf("edge worker must skip legacy deploy path, got package=%d inline=%d config=%d skills=%d",
+		t.Fatalf("edge worker must skip file-based deploy path, got package=%d inline=%d config=%d skills=%d",
 			deployPkg, writeInline, deployConfig, pushSkills)
 	}
 }
 
-func TestReconcileMemberConfigNonQwenPawKeepsLegacyPath(t *testing.T) {
+func TestReconcileMemberConfigNonQwenPawKeepsFileBasedPath(t *testing.T) {
 	deployer := mocks.NewMockDeployer()
 	state := &MemberState{
 		ProvResult: &service.WorkerProvisionResult{
@@ -639,7 +681,7 @@ func TestReconcileMemberConfigNonQwenPawKeepsLegacyPath(t *testing.T) {
 		t.Fatalf("non-qwenpaw must not write runtime config, got %d calls", got)
 	}
 	if deployPkg, writeInline, deployConfig, pushSkills, _ := deployer.CallCounts(); deployPkg != 1 || writeInline != 1 || deployConfig != 1 || pushSkills != 1 {
-		t.Fatalf("legacy deploy path call counts package=%d inline=%d config=%d skills=%d, want all 1",
+		t.Fatalf("file-based deploy path call counts package=%d inline=%d config=%d skills=%d, want all 1",
 			deployPkg, writeInline, deployConfig, pushSkills)
 	}
 }

@@ -5,6 +5,7 @@ import (
 	"net/url"
 	"os"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -39,8 +40,6 @@ func createWorkerCmd() *cobra.Command {
 		skills      string
 		packageURI  string
 		expose      string
-		team        string
-		role        string
 		outputFmt   string
 		waitTimeout time.Duration
 		noWait      bool
@@ -53,7 +52,7 @@ func createWorkerCmd() *cobra.Command {
 
   agt create worker --name alice --model qwen3.6-plus
   agt create worker --name alice --soul-file /path/to/SOUL.md --skills github-operations
-  agt create worker --name charlie --runtime copaw --expose 8080,3000
+  agt create worker --name charlie --runtime qwenpaw --expose 8080,3000
   To configure CPU/memory resources, use a YAML manifest and pass it with 'agt apply -f worker.yaml'.
   To configure mcpServers, use a YAML manifest and pass it with 'agt apply -f worker.yaml'.`,
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -90,13 +89,15 @@ func createWorkerCmd() *cobra.Command {
 			setIfNotEmpty(req, "identity", identity)
 			setIfNotEmpty(req, "soul", soul)
 			setIfNotEmpty(req, "package", packageURI)
-			setIfNotEmpty(req, "team", team)
-			setIfNotEmpty(req, "role", role)
 			if skills != "" {
 				req["skills"] = splitCSV(skills)
 			}
 			if expose != "" {
-				req["expose"] = parseExposePorts(expose)
+				ports, err := parseExposePorts(expose)
+				if err != nil {
+					return err
+				}
+				req["expose"] = ports
 			}
 
 			client := NewAPIClient()
@@ -130,7 +131,7 @@ func createWorkerCmd() *cobra.Command {
 
 	cmd.Flags().StringVar(&name, "name", "", "Worker name (required)")
 	cmd.Flags().StringVar(&model, "model", "", "LLM model ID (default: $AGENTTEAMS_DEFAULT_MODEL, else qwen3.6-plus)")
-	cmd.Flags().StringVar(&runtime, "runtime", "", "Agent runtime (openclaw|copaw|hermes|openhuman)")
+	cmd.Flags().StringVar(&runtime, "runtime", "", "Agent runtime (openclaw|copaw|qwenpaw|hermes|openhuman)")
 	cmd.Flags().StringVar(&image, "image", "", "Container image override")
 	cmd.Flags().StringVar(&identity, "identity", "", "Worker identity description")
 	cmd.Flags().StringVar(&soul, "soul", "", "Worker SOUL.md content (inline)")
@@ -138,8 +139,6 @@ func createWorkerCmd() *cobra.Command {
 	cmd.Flags().StringVar(&skills, "skills", "", "Comma-separated built-in skills")
 	cmd.Flags().StringVar(&packageURI, "package", "", "Package URI (nacos://[?authType=...], http://, oss://) or shorthand")
 	cmd.Flags().StringVar(&expose, "expose", "", "Comma-separated ports to expose (e.g. 8080,3000)")
-	cmd.Flags().StringVar(&team, "team", "", "Team name (assigns worker to a team)")
-	cmd.Flags().StringVar(&role, "role", "", "Role within team (team_leader|worker)")
 	cmd.Flags().StringVarP(&outputFmt, "output", "o", "", "Output format (json)")
 	cmd.Flags().DurationVar(&waitTimeout, "wait-timeout", 3*time.Minute, "Maximum time to wait for the Worker to report Ready")
 	cmd.Flags().BoolVar(&noWait, "no-wait", false, "Return immediately after the controller accepts the create request, without polling for Ready")
@@ -220,23 +219,24 @@ func createTeamCmd() *cobra.Command {
 		name                 string
 		teamName             string
 		leaderName           string
-		leaderModel          string
 		leaderHeartbeatEvery string
-		workerIdleTimeout    string
 		workers              string
 		description          string
+		adminName            string
+		adminMatrixID        string
+		peerMentions         bool
 	)
 
 	cmd := &cobra.Command{
 		Use:   "team",
 		Short: "Create a Team",
-		Long: `Create a new Team resource with a leader and optional workers.
+		Long: `Create a new Team resource that references existing Worker resources.
 
   agt create team --name alpha --leader-name alpha-lead
   agt create team --name alpha --leader-name alpha-lead --workers alice,bob
-  agt create team --name alpha --leader-name alpha-lead --leader-model claude-sonnet-4-6 --description "Frontend team"
-  agt create team --name alpha --leader-name alpha-lead --leader-heartbeat-every 30m --worker-idle-timeout 12h
-  To configure per-member CPU/memory resources, use a YAML manifest and pass it with 'agt apply -f team.yaml'.`,
+
+Create or update each Worker separately to configure its model, runtime, image,
+resources, skills, and lifecycle state.`,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if name == "" {
 				return fmt.Errorf("--name is required")
@@ -245,34 +245,26 @@ func createTeamCmd() *cobra.Command {
 				return fmt.Errorf("--leader-name is required")
 			}
 
-			leader := map[string]interface{}{
-				"name": leaderName,
+			workerMembers := []interface{}{
+				map[string]interface{}{"name": leaderName, "role": "team_leader"},
 			}
-			if leaderModel != "" {
-				leader["model"] = leaderModel
-			}
-			if leaderHeartbeatEvery != "" {
-				leader["heartbeat"] = map[string]interface{}{
-					"enabled": true,
-					"every":   leaderHeartbeatEvery,
-				}
-			}
-			setIfNotEmpty(leader, "workerIdleTimeout", workerIdleTimeout)
-
-			workerList := []interface{}{}
 			if workers != "" {
 				for _, w := range splitCSV(workers) {
-					workerList = append(workerList, map[string]interface{}{"name": w})
+					workerMembers = append(workerMembers, map[string]interface{}{"name": w, "role": "worker"})
 				}
 			}
 
 			req := map[string]interface{}{
-				"name":    name,
-				"leader":  leader,
-				"workers": workerList,
+				"name":          name,
+				"workerMembers": workerMembers,
 			}
 			setIfNotEmpty(req, "teamName", teamName)
 			setIfNotEmpty(req, "description", description)
+			setIfNotEmpty(req, "heartbeatEvery", leaderHeartbeatEvery)
+			if adminName != "" {
+				req["admin"] = map[string]interface{}{"name": adminName, "matrixUserId": adminMatrixID}
+			}
+			req["peerMentions"] = peerMentions
 
 			client := NewAPIClient()
 			var resp map[string]interface{}
@@ -287,11 +279,12 @@ func createTeamCmd() *cobra.Command {
 	cmd.Flags().StringVar(&name, "name", "", "Team name (required)")
 	cmd.Flags().StringVar(&teamName, "team-name", "", "Runtime/storage team name (defaults to --name)")
 	cmd.Flags().StringVar(&leaderName, "leader-name", "", "Leader worker name (required)")
-	cmd.Flags().StringVar(&leaderModel, "leader-model", "", "Leader LLM model")
 	cmd.Flags().StringVar(&leaderHeartbeatEvery, "leader-heartbeat-every", "", "Leader heartbeat interval (e.g. 30m)")
-	cmd.Flags().StringVar(&workerIdleTimeout, "worker-idle-timeout", "", "Idle timeout before the leader may sleep workers (e.g. 12h)")
-	cmd.Flags().StringVar(&workers, "workers", "", "Comma-separated worker names")
+	cmd.Flags().StringVar(&workers, "workers", "", "Comma-separated existing Worker resource names")
 	cmd.Flags().StringVar(&description, "description", "", "Team description")
+	cmd.Flags().StringVar(&adminName, "admin", "", "Existing Human resource used as Team Admin")
+	cmd.Flags().StringVar(&adminMatrixID, "admin-matrix-id", "", "Expected Matrix user ID for the Team Admin")
+	cmd.Flags().BoolVar(&peerMentions, "peer-mentions", true, "Allow Team Workers to mention peers")
 	return cmd
 }
 
@@ -378,7 +371,7 @@ func createManagerCmd() *cobra.Command {
 		Long: `Create a new Manager resource.
 
   agt create manager --name default --model qwen3.6-plus
-  agt create manager --name default --model claude-sonnet-4-6 --runtime copaw
+  agt create manager --name default --model claude-sonnet-4-6 --runtime qwenpaw
   To configure CPU/memory resources, use a YAML manifest and pass it with 'agt apply -f manager.yaml'.`,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if name == "" {
@@ -408,7 +401,7 @@ func createManagerCmd() *cobra.Command {
 
 	cmd.Flags().StringVar(&name, "name", "", "Manager name (required)")
 	cmd.Flags().StringVar(&model, "model", "", "LLM model ID (required)")
-	cmd.Flags().StringVar(&runtime, "runtime", "", "Agent runtime (openclaw|copaw|hermes|openhuman)")
+	cmd.Flags().StringVar(&runtime, "runtime", "", "Agent runtime (openclaw|copaw|qwenpaw)")
 	cmd.Flags().StringVar(&image, "image", "", "Container image override")
 	cmd.Flags().StringVar(&soul, "soul", "", "Manager SOUL.md content")
 	return cmd
@@ -487,13 +480,31 @@ func splitCSV(s string) []string {
 	return result
 }
 
-func parseExposePorts(s string) []map[string]interface{} {
-	var ports []map[string]interface{}
-	for _, p := range splitCSV(s) {
-		port := map[string]interface{}{"port": p}
+func parseExposePorts(s string) ([]map[string]interface{}, error) {
+	if strings.TrimSpace(s) == "" {
+		return nil, fmt.Errorf("--expose requires at least one port")
+	}
+
+	values := strings.Split(s, ",")
+	ports := make([]map[string]interface{}, 0, len(values))
+	seen := make(map[int]struct{}, len(values))
+	for _, raw := range values {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			return nil, fmt.Errorf("invalid --expose value %q: port entries must not be empty", s)
+		}
+		value, err := strconv.Atoi(raw)
+		if err != nil || value < 1 || value > 65535 {
+			return nil, fmt.Errorf("invalid --expose port %q: must be an integer between 1 and 65535", raw)
+		}
+		if _, exists := seen[value]; exists {
+			return nil, fmt.Errorf("duplicate --expose port %d", value)
+		}
+		seen[value] = struct{}{}
+		port := map[string]interface{}{"port": value}
 		ports = append(ports, port)
 	}
-	return ports
+	return ports, nil
 }
 
 func setIfNotEmpty(m map[string]interface{}, key, value string) {

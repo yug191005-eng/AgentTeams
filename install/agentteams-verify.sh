@@ -4,7 +4,7 @@
 # Usage:
 #   bash install/agentteams-verify.sh [container_name]   # default: agentteams-manager
 #
-# Runs 6 read-only reachability checks and prints PASS/FAIL per check.
+# Runs 7 read-only reachability checks and prints PASS/FAIL per check.
 # Exit code: 0 if all pass, 1 if any fail.
 #
 # ── Extension notes ────────────────────────────────────────────────────────────
@@ -66,6 +66,7 @@ PORT_CONSOLE="${PORT_CONSOLE:-18001}"
 
 PASS=0
 FAIL=0
+SKIP=0
 
 check_pass() {
     echo "  [PASS] $1"
@@ -75,6 +76,11 @@ check_pass() {
 check_fail() {
     echo "  [FAIL] $1"
     FAIL=$((FAIL + 1))
+}
+
+check_skip() {
+    echo "  [SKIP] $1"
+    SKIP=$((SKIP + 1))
 }
 
 # ---------- Checks ----------
@@ -160,6 +166,36 @@ else
         check_pass "OpenClaw Agent healthy"
     else
         check_fail "OpenClaw Agent healthy (output: ${agent_output:-<empty>})"
+    fi
+fi
+
+
+# 7. Dashboard accessible (optional component)
+ENV_FILE="${AGENTTEAMS_ENV_FILE:-${HOME}/agentteams-manager.env}"
+if [ ! -f "${ENV_FILE}" ]; then
+    check_skip "Dashboard not installed (no env file)"
+else
+    dashboard_enabled=$(grep -E '^AGENTTEAMS_DASHBOARD=' "${ENV_FILE}" 2>/dev/null | cut -d= -f2- | tr -d '\r')
+    dashboard_port=$(grep -E '^AGENTTEAMS_PORT_DASHBOARD=' "${ENV_FILE}" 2>/dev/null | cut -d= -f2- | tr -d '\r')
+    dashboard_enabled="${dashboard_enabled:-0}"
+    dashboard_port="${dashboard_port:-13000}"
+
+    if [ "${dashboard_enabled}" != "1" ]; then
+        check_skip "Dashboard not enabled"
+    else
+        if ! ${DOCKER_CMD} ps --format '{{.Names}}' 2>/dev/null | grep -qx "agentteams-dashboard"; then
+            check_fail "Dashboard container not running"
+        else
+            host_port=$(${DOCKER_CMD} port agentteams-dashboard 3000/tcp 2>/dev/null | head -1 | sed 's/.*://' || echo "")
+            if [ -z "${host_port}" ]; then
+                host_port="${dashboard_port}"
+            fi
+            if curl -s -o /dev/null -w "%{http_code}" "http://127.0.0.1:${host_port}/" --connect-timeout 5 2>/dev/null | grep -qE "200|301|302"; then
+                check_pass "Dashboard accessible on port ${host_port}"
+            else
+                check_fail "Dashboard not responding on port ${host_port}"
+            fi
+        fi
     fi
 fi
 

@@ -28,6 +28,7 @@ import (
 	dynamicfake "k8s.io/client-go/dynamic/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 )
 
@@ -97,6 +98,92 @@ func newWorkerRig(t *testing.T, objs ...client.Object) *workerTestRig {
 			DynamicClient:               localDynamic,
 			RemoteDynamicClientProvider: fakeRemoteDynamicProvider{client: remoteDynamic},
 		},
+	}
+}
+
+func TestWorkerTeamNameFindsReferencedTeam(t *testing.T) {
+	worker := &v1beta1.Worker{ObjectMeta: metav1.ObjectMeta{Name: "leader", Namespace: "agents"}}
+	team := &v1beta1.Team{
+		ObjectMeta: metav1.ObjectMeta{Name: "team-cr", Namespace: "agents"},
+		Spec: v1beta1.TeamSpec{
+			TeamName: "runtime-team",
+			WorkerMembers: []v1beta1.TeamWorkerRef{
+				{Name: "leader", Role: "team_leader"},
+			},
+		},
+	}
+	rig := newWorkerRig(t, worker, team)
+
+	got, err := rig.r.workerTeamName(context.Background(), worker)
+	if err != nil {
+		t.Fatalf("workerTeamName: %v", err)
+	}
+	if got != "runtime-team" {
+		t.Fatalf("workerTeamName=%q, want runtime-team", got)
+	}
+}
+
+func TestWorkerTeamNameUsesPersistedMembershipAnnotation(t *testing.T) {
+	worker := &v1beta1.Worker{ObjectMeta: metav1.ObjectMeta{
+		Name:      "leader",
+		Namespace: "agents",
+		Annotations: map[string]string{
+			v1beta1.AnnotationWorkerTeamName: "runtime-team",
+		},
+	}}
+	rig := newWorkerRig(t, worker)
+
+	got, err := rig.r.workerTeamName(context.Background(), worker)
+	if err != nil {
+		t.Fatalf("workerTeamName: %v", err)
+	}
+	if got != "runtime-team" {
+		t.Fatalf("workerTeamName=%q, want runtime-team", got)
+	}
+}
+
+func TestWorkerReconcileDoesNotOverwriteTeamOwnedRuntimeConfig(t *testing.T) {
+	worker := newWorker("leader", v1beta1.WorkerSpec{Runtime: "qwenpaw"})
+	team := &v1beta1.Team{
+		ObjectMeta: metav1.ObjectMeta{Name: "team-cr", Namespace: "default"},
+		Spec: v1beta1.TeamSpec{
+			TeamName: "runtime-team",
+			WorkerMembers: []v1beta1.TeamWorkerRef{
+				{Name: "leader", Role: "team_leader"},
+			},
+		},
+	}
+	rig := newWorkerRig(t, worker, team)
+
+	if _, _, err := rig.reconcile("leader"); err != nil {
+		t.Fatalf("reconcile referenced Worker: %v", err)
+	}
+	if got := len(rig.deployer.Calls.DeployMemberRuntimeConfig); got != 0 {
+		t.Fatalf("DeployMemberRuntimeConfig calls=%d, want 0 for Team-owned QwenPaw Worker", got)
+	}
+}
+
+func TestWorkerReconcileUsesTeamLeaderAssetsForFileConfiguredRuntime(t *testing.T) {
+	worker := newWorker("leader", v1beta1.WorkerSpec{Runtime: "copaw"})
+	team := &v1beta1.Team{
+		ObjectMeta: metav1.ObjectMeta{Name: "team-cr", Namespace: "default"},
+		Spec: v1beta1.TeamSpec{
+			TeamName: "runtime-team",
+			WorkerMembers: []v1beta1.TeamWorkerRef{
+				{Name: "leader", Role: "team_leader"},
+			},
+		},
+	}
+	rig := newWorkerRig(t, worker, team)
+
+	if _, _, err := rig.reconcile("leader"); err != nil {
+		t.Fatalf("reconcile referenced Worker: %v", err)
+	}
+	if got := len(rig.deployer.Calls.DeployWorkerConfig); got != 1 {
+		t.Fatalf("DeployWorkerConfig calls=%d, want 1", got)
+	}
+	if got := rig.deployer.Calls.DeployWorkerConfig[0].Role; got != RoleTeamLeader.String() {
+		t.Fatalf("DeployWorkerConfig role=%q, want %q", got, RoleTeamLeader.String())
 	}
 }
 
@@ -195,6 +282,70 @@ func newWorker(name string, spec v1beta1.WorkerSpec) *v1beta1.Worker {
 	return &v1beta1.Worker{
 		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default"},
 		Spec:       spec,
+	}
+}
+
+func TestWorkerReconcileDeleteBlocksReferencedTeamMember(t *testing.T) {
+	deletionTime := metav1.Now()
+	worker := newWorker("alpha-dev", v1beta1.WorkerSpec{})
+	worker.Finalizers = []string{finalizerName}
+	worker.DeletionTimestamp = &deletionTime
+	team := &v1beta1.Team{
+		ObjectMeta: metav1.ObjectMeta{Name: "alpha-team", Namespace: "default"},
+		Spec: v1beta1.TeamSpec{
+			WorkerMembers: []v1beta1.TeamWorkerRef{
+				{Name: "alpha-lead", Role: "team_leader"},
+				{Name: "alpha-dev", Role: "worker"},
+			},
+		},
+	}
+	rig := newWorkerRig(t, worker, team)
+
+	result, err := rig.r.Reconcile(context.Background(), reconcile.Request{
+		NamespacedName: types.NamespacedName{Name: worker.Name, Namespace: worker.Namespace},
+	})
+	if err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	if result.RequeueAfter <= 0 {
+		t.Fatalf("RequeueAfter = %v, want a delayed retry", result.RequeueAfter)
+	}
+
+	var got v1beta1.Worker
+	if err := rig.client.Get(context.Background(), client.ObjectKeyFromObject(worker), &got); err != nil {
+		t.Fatalf("get deleting Worker: %v", err)
+	}
+	if !controllerutil.ContainsFinalizer(&got, finalizerName) {
+		t.Fatalf("finalizer %q was removed while Worker is referenced by Team", finalizerName)
+	}
+}
+
+func TestReconcileManagerAccessRemovesManagerFromTeamWorkerRoom(t *testing.T) {
+	ctx := context.Background()
+	worker := &v1beta1.Worker{
+		ObjectMeta: metav1.ObjectMeta{Name: "dev", Namespace: "default"},
+		Status: v1beta1.WorkerStatus{
+			RoomID: "!room-dev:matrix.local",
+		},
+	}
+	team := &v1beta1.Team{
+		ObjectMeta: metav1.ObjectMeta{Name: "team-a", Namespace: "default"},
+		Spec: v1beta1.TeamSpec{
+			WorkerMembers: []v1beta1.TeamWorkerRef{
+				{Name: "lead", Role: RoleTeamLeader.String()},
+				{Name: "dev", Role: RoleTeamWorker.String()},
+			},
+		},
+	}
+	rig := newWorkerRig(t, worker.DeepCopy(), team.DeepCopy())
+	rig.r.ManagerConfig, _ = newTestManagerConfig(t)
+
+	rig.r.reconcileManagerAccess(ctx, worker, MemberContext{RuntimeName: "dev"}, &MemberState{})
+
+	if got := rig.provisioner.Calls.ForceLeaveRoom; len(got) != 1 {
+		t.Fatalf("ForceLeaveRoom calls=%+v, want Manager removed from Team worker room", got)
+	} else if got[0].UserID != "@manager:matrix.local" || got[0].RoomID != "!room-dev:matrix.local" {
+		t.Fatalf("ForceLeaveRoom call=%+v, want Manager removed from !room-dev:matrix.local", got[0])
 	}
 }
 
@@ -439,7 +590,7 @@ func TestSandboxWorkerRoutesToUnifiedSandboxClaim(t *testing.T) {
 			t.Fatalf("dynamic mount attributes=%v, want credentialProviderName=%s", mount.Attributes, wantCredProviders[mount.MountPath])
 		}
 		if _, ok := mount.Attributes["credProviderName"]; ok {
-			t.Fatalf("legacy credProviderName should be omitted: %v", mount.Attributes)
+			t.Fatalf("managerConfig credProviderName should be omitted: %v", mount.Attributes)
 		}
 		switch mount.MountPath {
 		case "/var/run/secrets/agentteams", "/mnt/agentteams/env":
@@ -781,10 +932,10 @@ func TestSandboxWorkerIgnoresLegacyWorkerDepsMountEntries(t *testing.T) {
 	}
 	for _, mount := range req.WorkersDeps.DynamicVolumeMounts {
 		if mount.PVName != backend.BuiltinSandboxInstanceName {
-			t.Fatalf("legacy mount was not normalized to instance PV: %+v", mount)
+			t.Fatalf("managerConfig mount was not normalized to instance PV: %+v", mount)
 		}
 		if strings.HasPrefix(mount.SubPath, "instances/alice/") {
-			t.Fatalf("legacy subPath should be ignored, got %+v", mount)
+			t.Fatalf("managerConfig subPath should be ignored, got %+v", mount)
 		}
 	}
 	depsReq := rig.deployer.Calls.PrepareWorkerDeps[0]
@@ -794,7 +945,7 @@ func TestSandboxWorkerIgnoresLegacyWorkerDepsMountEntries(t *testing.T) {
 		t.Fatalf("PrepareWorkerDeps subPaths=%+v", depsReq)
 	}
 	if _, err := rig.r.DynamicClient.Resource(workerDepsPVGVR).Get(context.Background(), "agentteams-prod-001", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
-		t.Fatalf("legacy per-worker PV should not be created, err=%v", err)
+		t.Fatalf("managerConfig per-worker PV should not be created, err=%v", err)
 	}
 }
 
@@ -851,7 +1002,7 @@ func TestSandboxWorkersShareInstancePV(t *testing.T) {
 				t.Fatalf("worker %s mount attributes=%v, want %s", req.Name, mount.Attributes, wantCredProvider)
 			}
 			if _, ok := mount.Attributes["credProviderName"]; ok {
-				t.Fatalf("worker %s legacy credProviderName should be omitted: %v", req.Name, mount.Attributes)
+				t.Fatalf("worker %s managerConfig credProviderName should be omitted: %v", req.Name, mount.Attributes)
 			}
 			if !strings.HasPrefix(mount.SubPath, "workers-deps/"+runtimeName+"/") {
 				t.Fatalf("worker %s mount subPath=%q, want EffectiveWorkerName-specific subPath", req.Name, mount.SubPath)
@@ -1060,6 +1211,211 @@ func TestSandboxClaimRefreshesWorkerDepsForRunningWorker(t *testing.T) {
 	}
 	if req.Storage != nil {
 		t.Fatalf("PrepareWorkerDeps Storage=%T, want nil so main workspace OSS is used", req.Storage)
+	}
+}
+
+func TestDockerWorkerRefreshesProjectedTokenWithoutRecreate(t *testing.T) {
+	dockerBackend := mocks.NewMockWorkerBackend()
+	dockerBackend.NameOverride = "docker"
+	if _, err := dockerBackend.Create(context.Background(), backend.CreateRequest{Name: "docker-token-worker"}); err != nil {
+		t.Fatalf("seed docker backend: %v", err)
+	}
+	dockerBackend.ClearCalls()
+
+	provisioner := mocks.NewMockProvisioner()
+	mctx := MemberContext{
+		Name:                 "docker-token-worker",
+		RuntimeName:          "docker-token-worker",
+		Namespace:            "default",
+		Spec:                 v1beta1.WorkerSpec{Model: "qwen-plus", Image: "worker:set"},
+		BackendRuntime:       v1beta1.BackendRuntimePod,
+		StatusBackendRuntime: v1beta1.BackendRuntimePod,
+		AppliedSpecHash:      "hash",
+		CurrentSpecHash:      "hash",
+	}
+	deps := MemberDeps{
+		Provisioner:                provisioner,
+		Deployer:                   mocks.NewMockDeployer(),
+		EnvBuilder:                 mocks.NewMockEnvBuilder(),
+		Backend:                    backend.NewRegistry([]backend.WorkerBackend{dockerBackend}),
+		AuthTokenExpirationSeconds: 900,
+	}
+	state := &MemberState{
+		ProvResult: &service.WorkerProvisionResult{MatrixToken: "matrix-token", GatewayKey: "gateway-key"},
+	}
+
+	if _, err := ensureMemberContainerPresent(context.Background(), deps, mctx, state); err != nil {
+		t.Fatalf("ensureMemberContainerPresent: %v", err)
+	}
+	if len(dockerBackend.Calls.Create) != 0 || len(dockerBackend.Calls.Delete) != 0 {
+		t.Fatalf("running Docker Worker was recreated: create=%v delete=%v", dockerBackend.Calls.Create, dockerBackend.Calls.Delete)
+	}
+	if len(provisioner.Calls.RequestSATokenWithExpiration) != 1 {
+		t.Fatalf("token projection calls=%v", provisioner.Calls.RequestSATokenWithExpiration)
+	}
+	if provisioner.Calls.RequestSATokenWithExpiration[0].ExpirationSeconds != 900 {
+		t.Fatalf("token expiration=%d, want configured 900", provisioner.Calls.RequestSATokenWithExpiration[0].ExpirationSeconds)
+	}
+	if len(dockerBackend.Calls.ProjectAuthToken) != 1 {
+		t.Fatalf("ProjectAuthToken calls=%v", dockerBackend.Calls.ProjectAuthToken)
+	}
+	if call := dockerBackend.Calls.ProjectAuthToken[0]; call.Name != mctx.Name || call.Token != "mock-sa-token-"+mctx.Name {
+		t.Fatalf("ProjectAuthToken call=%+v", call)
+	}
+	if state.RequeueAfter <= 0 {
+		t.Fatalf("state.RequeueAfter=%v, want token refresh schedule", state.RequeueAfter)
+	}
+}
+
+func TestDockerWorkerCreateUsesConfiguredProjectedToken(t *testing.T) {
+	dockerBackend := mocks.NewMockWorkerBackend()
+	dockerBackend.NameOverride = "docker"
+	provisioner := mocks.NewMockProvisioner()
+	mctx := MemberContext{
+		Name:                 "docker-create-token-worker",
+		RuntimeName:          "docker-create-token-worker",
+		Namespace:            "default",
+		Spec:                 v1beta1.WorkerSpec{Model: "qwen-plus", Image: "worker:set"},
+		BackendRuntime:       v1beta1.BackendRuntimePod,
+		StatusBackendRuntime: v1beta1.BackendRuntimePod,
+	}
+	dockerTokenProjections.Delete(sandboxSetTokenProjectionKey(mctx))
+	defer dockerTokenProjections.Delete(sandboxSetTokenProjectionKey(mctx))
+	deps := MemberDeps{
+		Provisioner:                provisioner,
+		Deployer:                   mocks.NewMockDeployer(),
+		EnvBuilder:                 mocks.NewMockEnvBuilder(),
+		Backend:                    backend.NewRegistry([]backend.WorkerBackend{dockerBackend}),
+		AuthTokenExpirationSeconds: 900,
+	}
+	state := &MemberState{
+		ProvResult: &service.WorkerProvisionResult{MatrixToken: "matrix-token", GatewayKey: "gateway-key"},
+	}
+
+	if _, err := createMemberContainer(context.Background(), deps, mctx, state, dockerBackend); err != nil {
+		t.Fatalf("createMemberContainer: %v", err)
+	}
+	if len(provisioner.Calls.RequestSAToken) != 0 {
+		t.Fatalf("legacy RequestSAToken calls=%v", provisioner.Calls.RequestSAToken)
+	}
+	if len(provisioner.Calls.RequestSATokenWithExpiration) != 1 {
+		t.Fatalf("token projection calls=%v", provisioner.Calls.RequestSATokenWithExpiration)
+	}
+	if provisioner.Calls.RequestSATokenWithExpiration[0].ExpirationSeconds != 900 {
+		t.Fatalf("token expiration=%d, want configured 900", provisioner.Calls.RequestSATokenWithExpiration[0].ExpirationSeconds)
+	}
+	if len(dockerBackend.Calls.CreateReqs) != 1 {
+		t.Fatalf("create requests=%v", dockerBackend.Calls.CreateReqs)
+	}
+	req := dockerBackend.Calls.CreateReqs[0]
+	if req.AuthToken != "mock-sa-token-"+mctx.Name || req.AuthTokenFile != backend.DefaultAuthTokenFile {
+		t.Fatalf("projected token request AuthToken=%q AuthTokenFile=%q", req.AuthToken, req.AuthTokenFile)
+	}
+	if state.RequeueAfter <= 0 {
+		t.Fatalf("state.RequeueAfter=%v, want token refresh schedule", state.RequeueAfter)
+	}
+}
+
+func TestDockerWorkerTokenRefreshFailureKeepsExistingProjection(t *testing.T) {
+	dockerBackend := mocks.NewMockWorkerBackend()
+	dockerBackend.NameOverride = "docker"
+	if _, err := dockerBackend.Create(context.Background(), backend.CreateRequest{Name: "docker-token-retry-worker"}); err != nil {
+		t.Fatalf("seed docker backend: %v", err)
+	}
+	dockerBackend.ClearCalls()
+	dockerBackend.ProjectAuthTokenFn = func(context.Context, string, string) error {
+		return errors.New("temporary Docker API failure")
+	}
+
+	provisioner := mocks.NewMockProvisioner()
+	mctx := MemberContext{
+		Name:                 "docker-token-retry-worker",
+		RuntimeName:          "docker-token-retry-worker",
+		Namespace:            "default",
+		Spec:                 v1beta1.WorkerSpec{Model: "qwen-plus", Image: "worker:set"},
+		BackendRuntime:       v1beta1.BackendRuntimePod,
+		StatusBackendRuntime: v1beta1.BackendRuntimePod,
+		AppliedSpecHash:      "hash",
+		CurrentSpecHash:      "hash",
+	}
+	key := sandboxSetTokenProjectionKey(mctx)
+	dockerTokenProjections.Store(key, sandboxSetTokenProjectionState{
+		NextRefresh: time.Now().Add(-time.Minute),
+		Expiration:  time.Now().Add(20 * time.Minute),
+	})
+	defer dockerTokenProjections.Delete(key)
+	deps := MemberDeps{
+		Provisioner: provisioner,
+		Deployer:    mocks.NewMockDeployer(),
+		EnvBuilder:  mocks.NewMockEnvBuilder(),
+		Backend:     backend.NewRegistry([]backend.WorkerBackend{dockerBackend}),
+	}
+	state := &MemberState{
+		ProvResult: &service.WorkerProvisionResult{MatrixToken: "matrix-token", GatewayKey: "gateway-key"},
+	}
+
+	if _, err := ensureMemberContainerPresent(context.Background(), deps, mctx, state); err != nil {
+		t.Fatalf("ensureMemberContainerPresent: %v", err)
+	}
+	if state.RequeueAfter != sandboxSetTokenRetryAfter {
+		t.Fatalf("state.RequeueAfter=%v, want %v", state.RequeueAfter, sandboxSetTokenRetryAfter)
+	}
+	if !strings.Contains(state.Message, "existing token is valid until") {
+		t.Fatalf("state.Message=%q", state.Message)
+	}
+	if len(dockerBackend.Calls.Create) != 0 || len(dockerBackend.Calls.Delete) != 0 {
+		t.Fatalf("refresh failure recreated Worker: create=%v delete=%v", dockerBackend.Calls.Create, dockerBackend.Calls.Delete)
+	}
+}
+
+func TestStoppedDockerWorkerStartsBeforeTokenRefresh(t *testing.T) {
+	dockerBackend := mocks.NewMockWorkerBackend()
+	dockerBackend.NameOverride = "docker"
+	if _, err := dockerBackend.Create(context.Background(), backend.CreateRequest{Name: "docker-stopped-token-worker"}); err != nil {
+		t.Fatalf("seed docker backend: %v", err)
+	}
+	if err := dockerBackend.Stop(context.Background(), "docker-stopped-token-worker"); err != nil {
+		t.Fatalf("stop docker backend: %v", err)
+	}
+	dockerBackend.ClearCalls()
+	projectedWhileRunning := false
+	dockerBackend.ProjectAuthTokenFn = func(ctx context.Context, name, _ string) error {
+		result, err := dockerBackend.Status(ctx, name)
+		if err != nil {
+			return err
+		}
+		projectedWhileRunning = result.Status == backend.StatusRunning
+		return nil
+	}
+
+	mctx := MemberContext{
+		Name:                 "docker-stopped-token-worker",
+		RuntimeName:          "docker-stopped-token-worker",
+		Namespace:            "default",
+		Spec:                 v1beta1.WorkerSpec{Model: "qwen-plus", Image: "worker:set"},
+		BackendRuntime:       v1beta1.BackendRuntimePod,
+		StatusBackendRuntime: v1beta1.BackendRuntimePod,
+		AppliedSpecHash:      "hash",
+		CurrentSpecHash:      "hash",
+	}
+	key := sandboxSetTokenProjectionKey(mctx)
+	dockerTokenProjections.Delete(key)
+	defer dockerTokenProjections.Delete(key)
+	deps := MemberDeps{
+		Provisioner: mocks.NewMockProvisioner(),
+		Deployer:    mocks.NewMockDeployer(),
+		EnvBuilder:  mocks.NewMockEnvBuilder(),
+		Backend:     backend.NewRegistry([]backend.WorkerBackend{dockerBackend}),
+	}
+	state := &MemberState{
+		ProvResult: &service.WorkerProvisionResult{MatrixToken: "matrix-token", GatewayKey: "gateway-key"},
+	}
+
+	if _, err := ensureMemberContainerPresent(context.Background(), deps, mctx, state); err != nil {
+		t.Fatalf("ensureMemberContainerPresent: %v", err)
+	}
+	if !projectedWhileRunning {
+		t.Fatal("token was projected before the stopped Docker Worker was started")
 	}
 }
 
@@ -1320,7 +1676,7 @@ func TestHashAppliedWorkerSpec_WorkerDepsLayoutVersionAffectsSandboxOrMounts(t *
 		Image: "test:v1",
 	}
 	if got, want := hashAppliedWorkerSpec(base), legacyHashAppliedWorkerSpecForTest(base); got != want {
-		t.Fatalf("hash without mounts changed: got %q, want legacy direct spec hash %q", got, want)
+		t.Fatalf("hash without mounts changed: got %q, want managerConfig direct spec hash %q", got, want)
 	}
 	sandboxRuntime := v1beta1.BackendRuntimeSandbox
 	sandbox := base
@@ -1328,7 +1684,7 @@ func TestHashAppliedWorkerSpec_WorkerDepsLayoutVersionAffectsSandboxOrMounts(t *
 	if got, want := workerDepsLayoutHashVersion(sandbox), workerDepsLayoutVersion; got != want {
 		t.Fatalf("sandbox worker deps layout version=%q, want %q", got, want)
 	}
-	if got, legacy := hashAppliedWorkerSpec(sandbox), legacyHashAppliedWorkerSpecForTest(sandbox); got == legacy {
+	if got, managerConfig := hashAppliedWorkerSpec(sandbox), legacyHashAppliedWorkerSpecForTest(sandbox); got == managerConfig {
 		t.Fatalf("sandbox hash should include worker deps layout version, got unchanged %q", got)
 	}
 	withMount := base
@@ -1337,7 +1693,7 @@ func TestHashAppliedWorkerSpec_WorkerDepsLayoutVersionAffectsSandboxOrMounts(t *
 	if got, want := workerDepsLayoutHashVersion(withMount), workerDepsLayoutVersion; got != want {
 		t.Fatalf("worker deps layout version=%q, want %q", got, want)
 	}
-	if got, legacy := hashAppliedWorkerSpec(withMount), legacyHashAppliedWorkerSpecForTest(withMount); got == legacy {
+	if got, managerConfig := hashAppliedWorkerSpec(withMount), legacyHashAppliedWorkerSpecForTest(withMount); got == managerConfig {
 		t.Fatalf("hash with mounts should include worker deps layout version, got unchanged %q", got)
 	}
 }
@@ -1510,93 +1866,35 @@ func TestHashAppliedWorkerSpecForRuntimeQwenPawExcludesHotConfig(t *testing.T) {
 
 func workerBoolPtr(v bool) *bool { return &v }
 
-// TestWorkerMemberContext_SpecChangedGate locks in the brand-new-worker
-// guard. The "brand new" case is the load-bearing one: a second reconcile
-// queued by the finalizer write can read a stale informer cache and see
-// the just-created container as Running while ObservedGeneration is still
-// 0. Without the gate, SpecChanged=true on that intervening pass can delete
-// the container right after first create.
+// TestWorkerMemberContext_SpecChangedGate locks in status.specHash as the sole
+// applied-runtime comparison. A brand-new Worker has no applied hash and must
+// follow the create path rather than being treated as an update.
 func TestWorkerMemberContext_SpecChangedGate(t *testing.T) {
 	r := &WorkerReconciler{ControllerName: "ctl-x"}
+	baseline := &v1beta1.Worker{}
+	baseline.Name = "solo"
+	desiredHash := r.workerMemberContext(baseline).AppliedSpecHash
 
 	cases := []struct {
-		name     string
-		gen      int64
-		observed int64
-		want     bool
+		name       string
+		statusHash string
+		want       bool
 	}{
-		// Brand-new Worker: never reconciled. Must NOT report SpecChanged
-		// even though Generation > ObservedGeneration — that delta is the
-		// "we have never observed this resource" signal, not a user edit.
-		{"brand_new", 1, 0, false},
-		// First reconcile committed: no edit pending.
-		{"observed_no_edit", 1, 1, false},
-		// User edit after first reconcile: spec genuinely diverged.
-		{"observed_with_edit", 2, 1, true},
-		// Periodic resync with no spec change.
-		{"resync_no_edit", 5, 5, false},
+		{"brand_new", "", false},
+		{"applied_spec_matches", desiredHash, false},
+		{"applied_spec_differs", "stale-spec-hash", true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			w := &v1beta1.Worker{}
 			w.Name = "solo"
-			w.Generation = tc.gen
-			w.Status.ObservedGeneration = tc.observed
+			w.Status.SpecHash = tc.statusHash
 			mctx := r.workerMemberContext(w)
 			if mctx.SpecChanged != tc.want {
-				t.Fatalf("SpecChanged for (gen=%d, observed=%d): got %v, want %v",
-					tc.gen, tc.observed, mctx.SpecChanged, tc.want)
+				t.Fatalf("SpecChanged for status hash %q: got %v, want %v",
+					tc.statusHash, mctx.SpecChanged, tc.want)
 			}
 		})
-	}
-}
-
-func TestWorkerReconcilerLegacySkipsDecoupledTeamMemberStandaloneState(t *testing.T) {
-	ctx := context.Background()
-	worker := &v1beta1.Worker{
-		ObjectMeta: metav1.ObjectMeta{Name: "dev", Namespace: "default"},
-		Spec:       v1beta1.WorkerSpec{Model: "qwen"},
-		Status: v1beta1.WorkerStatus{
-			Phase:        "Running",
-			MatrixUserID: "@dev:matrix.local",
-			RoomID:       "!room-dev:matrix.local",
-		},
-	}
-	team := &v1beta1.Team{
-		ObjectMeta: metav1.ObjectMeta{Name: "alpha", Namespace: "default"},
-		Spec: v1beta1.TeamSpec{
-			WorkerMembers: []v1beta1.TeamWorkerRef{
-				{Name: "lead", Role: RoleTeamLeader.String()},
-				{Name: "dev"},
-			},
-		},
-	}
-
-	scheme := runtime.NewScheme()
-	if err := v1beta1.AddToScheme(scheme); err != nil {
-		t.Fatalf("register scheme: %v", err)
-	}
-	c := fake.NewClientBuilder().
-		WithScheme(scheme).
-		WithObjects(worker.DeepCopy(), team.DeepCopy()).
-		Build()
-	legacy, fakeOSS := newTestLegacy(t)
-	prov := mocks.NewMockProvisioner()
-	prov.MatrixUserIDFn = func(name string) string {
-		return "@" + name + ":matrix.local"
-	}
-	r := &WorkerReconciler{
-		Client:      c,
-		Provisioner: prov,
-		Legacy:      legacy,
-	}
-
-	r.reconcileLegacy(ctx, worker, &MemberState{
-		ProvResult: &service.WorkerProvisionResult{MatrixUserID: "@dev:matrix.local"},
-	})
-
-	if _, err := fakeOSS.GetObject(ctx, "agents/manager/workers-registry.json"); err == nil {
-		t.Fatalf("WorkerReconciler must not write standalone workers-registry rows for decoupled Team members")
 	}
 }
 

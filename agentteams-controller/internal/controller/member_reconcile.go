@@ -14,7 +14,6 @@ import (
 	"time"
 
 	v1beta1 "github.com/agentscope-ai/AgentTeams/agentteams-controller/api/v1beta1"
-	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/agentconfig"
 	authpkg "github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/auth"
 	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/backend"
 	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/gateway"
@@ -64,6 +63,7 @@ var (
 	workerDepsAgentRoleBindingGVR   = schema.GroupVersionResource{Group: "agentidentity.alibabacloud.com", Version: "v1alpha1", Resource: "agentrolebindings"}
 
 	sandboxSetTokenProjections sync.Map
+	dockerTokenProjections     sync.Map
 )
 
 type sandboxSetTokenProjectionState struct {
@@ -71,17 +71,17 @@ type sandboxSetTokenProjectionState struct {
 	Expiration  time.Time
 }
 
-// String renders the role as stored in annotations / legacy registries.
+// String renders the runtime role.
 func (r MemberRole) String() string { return string(r) }
 
 // MemberContext carries the CR-independent inputs needed to converge a single
-// worker-like member (standalone worker, team leader, or team worker). The
-// WorkerReconciler builds one from a Worker CR; the TeamReconciler builds one
-// per Team member directly from the Team CR without ever materializing a
-// Worker CR.
+// worker-like member. The WorkerReconciler builds one from a Worker CR; the
+// TeamReconciler uses the same structure while applying Team-owned context to
+// referenced Worker CRs.
 type MemberContext struct {
 	Name        string // Kubernetes resource identity (CR/Pod/SA key)
 	RuntimeName string // business/runtime identity (Matrix/OSS/room alias key)
+	TeamName    string // effective Team identity used for scoped storage access
 	Namespace   string
 	Role        MemberRole
 	Spec        v1beta1.WorkerSpec
@@ -97,15 +97,9 @@ type MemberContext struct {
 	// ReconcileMemberContainer recreates the container; when false, a
 	// running/starting container is left alone.
 	//
-	// Callers are responsible for computing this correctly:
-	//   WorkerReconciler: desired pod hash != Worker.status.specHash
-	//   TeamReconciler:   desired pod hash != Team.status.members[].specHash
-	//
-	// Using a boolean (instead of reusing Generation != ObservedGeneration)
-	// isolates the "did the spec change" question from the transport that
-	// answers it, so Team members — which have no per-member Generation —
-	// can participate without abusing the int64 fields.
-	//
+	// WorkerReconciler computes this as desired pod hash !=
+	// Worker.status.specHash. It is separate from Generation metadata so the
+	// runtime comparison stays explicit.
 	SpecChanged bool
 
 	// AppliedSpecHash is the controller-computed hash of the source spec
@@ -114,26 +108,12 @@ type MemberContext struct {
 	AppliedSpecHash string
 
 	// CurrentSpecHash is the owning CR status hash from the start of this
-	// reconcile. Empty means a brand-new or pre-upgrade status; sandbox live
-	// annotations may be read only as a migration fallback in that case.
+	// reconcile. Empty means the runtime has not recorded an applied hash yet.
 	CurrentSpecHash string
 
 	// IsUpdate indicates the member has been successfully provisioned before;
 	// controls MCP reauthorization and deployer "update" semantics.
 	IsUpdate bool
-
-	// Team linkage (empty for standalone).
-	TeamName           string
-	TeamLeaderName     string
-	TeamRoomID         string
-	LeaderDMRoomID     string
-	TeamAdminName      string
-	TeamAdminMatrixID  string
-	TeamCoordinatorIDs []string
-	TeamMembers        []service.RuntimeConfigTeamMember
-
-	// Heartbeat config from Team CR leader spec (nil for non-leader members)
-	Heartbeat *agentconfig.HeartbeatConfig
 
 	// ExistingMatrixUserID is non-empty when prior provisioning has recorded a
 	// Matrix user; the Infra phase then uses RefreshWorkerCredentials instead of
@@ -148,9 +128,7 @@ type MemberContext struct {
 	ExistingRoomID      string
 	CurrentExposedPorts []v1beta1.ExposedPortStatus
 
-	// PodLabels are merged into backend.CreateRequest.Labels. Used by Team
-	// members to tag pods with the team identity label so the Team
-	// reconciler can watch member pod lifecycle events.
+	// PodLabels are merged into backend.CreateRequest.Labels.
 	PodLabels map[string]string
 
 	// Owner is the CR that logically owns the member's Pod lifecycle. The
@@ -181,8 +159,8 @@ type MemberContext struct {
 	BackendRuntime string
 
 	// StatusBackendRuntime is the currently deployed backend type from
-	// status.backendRuntime. Empty means first reconcile (new worker or
-	// migration from a pre-upgrade controller).
+	// status.backendRuntime. Empty means the Worker has not recorded a
+	// successfully deployed backend yet.
 	StatusBackendRuntime string
 }
 
@@ -198,7 +176,7 @@ type MemberState struct {
 	ProvResult *service.WorkerProvisionResult
 
 	// BackendRuntime is set during reconcile when a backend switch occurs
-	// or on first reconcile (migration). Written back to
+	// or on the first successful deployment. Written back to
 	// Worker.Status.BackendRuntime by the owning reconciler.
 	BackendRuntime string
 
@@ -334,8 +312,6 @@ func ReconcileMemberInfra(ctx context.Context, d MemberDeps, m MemberContext, st
 		Name:           m.RuntimeName,
 		CredentialName: m.Name,
 		Role:           m.Role.String(),
-		TeamName:       m.TeamName,
-		TeamLeaderName: m.TeamLeaderName,
 	})
 	if err != nil {
 		if errors.Is(err, matrix.ErrAppServiceNotReady) {
@@ -392,14 +368,6 @@ func ReconcileMemberConfig(ctx context.Context, d MemberDeps, m MemberContext, s
 	}
 
 	if effectiveRuntime == backend.RuntimeQwenPaw || m.DeployMode == v1beta1.DeployModeEdge {
-		leaderRuntimeName := m.TeamLeaderName
-		if leaderRuntimeName == "" && m.Role == RoleTeamLeader {
-			leaderRuntimeName = m.RuntimeName
-		}
-		leaderName := leaderRuntimeName
-		if leaderName == "" && m.Role == RoleTeamLeader {
-			leaderName = m.Name
-		}
 		runtime := effectiveRuntime
 		var matrixAccessToken, gatewayKey string
 		skillRegistryURL, skillRegistryAuthType := runtimeSkillRegistryConfig(d, m, state)
@@ -422,14 +390,6 @@ func ReconcileMemberConfig(ctx context.Context, d MemberDeps, m MemberContext, s
 			AIGatewayURL:          aiGatewayURL,
 			SkillRegistryURL:      skillRegistryURL,
 			SkillRegistryAuthType: skillRegistryAuthType,
-			TeamName:              m.TeamName,
-			TeamRoomID:            m.TeamRoomID,
-			LeaderName:            leaderName,
-			LeaderRuntimeName:     leaderRuntimeName,
-			LeaderDMRoomID:        m.LeaderDMRoomID,
-			TeamAdminName:         m.TeamAdminName,
-			TeamAdminMatrixID:     m.TeamAdminMatrixID,
-			TeamMembers:           m.TeamMembers,
 		}); err != nil {
 			return fmt.Errorf("deploy runtime config: %w", err)
 		}
@@ -444,22 +404,15 @@ func ReconcileMemberConfig(ctx context.Context, d MemberDeps, m MemberContext, s
 	}
 
 	if err := d.Deployer.DeployWorkerConfig(ctx, service.WorkerDeployRequest{
-		Name:              m.RuntimeName,
-		Spec:              m.Spec,
-		Role:              m.Role.String(),
-		TeamName:          m.TeamName,
-		TeamLeaderName:    m.TeamLeaderName,
-		TeamRoomID:        m.TeamRoomID,
-		LeaderDMRoomID:    m.LeaderDMRoomID,
-		TeamMembers:       m.TeamMembers,
-		MatrixToken:       state.ProvResult.MatrixToken,
-		GatewayKey:        state.ProvResult.GatewayKey,
-		MatrixPassword:    state.ProvResult.MatrixPassword,
-		McpServers:        m.Spec.McpServers,
-		TeamAdminMatrixID: m.TeamAdminMatrixID,
-		Heartbeat:         m.Heartbeat,
-		IsUpdate:          m.IsUpdate,
-		AIGatewayURL:      aiGatewayURL,
+		Name:           m.RuntimeName,
+		Spec:           m.Spec,
+		Role:           m.Role.String(),
+		MatrixToken:    state.ProvResult.MatrixToken,
+		GatewayKey:     state.ProvResult.GatewayKey,
+		MatrixPassword: state.ProvResult.MatrixPassword,
+		McpServers:     m.Spec.McpServers,
+		IsUpdate:       m.IsUpdate,
+		AIGatewayURL:   aiGatewayURL,
 	}); err != nil {
 		return fmt.Errorf("deploy worker config: %w", err)
 	}
@@ -577,6 +530,16 @@ func ensureMemberContainerPresent(ctx context.Context, d MemberDeps, m MemberCon
 	switch result.Status {
 	case backend.StatusRunning, backend.StatusStarting, backend.StatusReady:
 		state.ContainerState = string(result.Status)
+		if wb.Name() == "docker" {
+			requeueAfter, tokenMessage, err := refreshDockerWorkerToken(ctx, d, m, wb)
+			state.RequeueAfter = minPositiveDuration(state.RequeueAfter, requeueAfter)
+			if tokenMessage != "" {
+				state.Message = tokenMessage
+			}
+			if err != nil {
+				return reconcile.Result{RequeueAfter: reconcileRetryDelay}, err
+			}
+		}
 		if wb.Name() == "sandbox" && memberUsesSandboxClaim(m) {
 			requeueAfter, tokenMessage, err := refreshSandboxSetWorkerDeps(ctx, d, m, state.ProvResult)
 			state.RequeueAfter = minPositiveDuration(state.RequeueAfter, requeueAfter)
@@ -592,13 +555,12 @@ func ensureMemberContainerPresent(ctx context.Context, d MemberDeps, m MemberCon
 			if result.Status == backend.StatusStarting {
 				return reconcile.Result{RequeueAfter: reconcileRetryDelay}, nil
 			}
-			if !memberRuntimeStale(result, m, false) {
+			if !memberRuntimeStale(m, false) {
 				return reconcile.Result{}, nil
 			}
 			logger.Info("sandbox spec hash mismatch, recreating container",
 				"name", m.Name,
 				"currentHash", m.CurrentSpecHash,
-				"legacyAppliedHash", result.AppliedSpecHash,
 				"desiredHash", m.AppliedSpecHash)
 			if err := wb.Delete(ctx, m.Name); err != nil && !errors.Is(err, backend.ErrNotFound) {
 				return reconcile.Result{}, fmt.Errorf("delete container for recreate: %w", err)
@@ -619,11 +581,19 @@ func ensureMemberContainerPresent(ctx context.Context, d MemberDeps, m MemberCon
 			if err := wb.Start(ctx, m.Name); err != nil {
 				return reconcile.Result{}, fmt.Errorf("start container: %w", err)
 			}
+			requeueAfter, tokenMessage, err := refreshDockerWorkerToken(ctx, d, m, wb)
+			state.RequeueAfter = minPositiveDuration(state.RequeueAfter, requeueAfter)
+			if tokenMessage != "" {
+				state.Message = tokenMessage
+			}
+			if err != nil {
+				return reconcile.Result{RequeueAfter: reconcileRetryDelay}, err
+			}
 			return reconcile.Result{}, nil
 		}
 
 		if wb.Name() == "sandbox" {
-			if !memberRuntimeStale(result, m, true) {
+			if !memberRuntimeStale(m, true) {
 				if err := wb.Start(ctx, m.Name); err != nil {
 					return reconcile.Result{}, fmt.Errorf("resume sandbox: %w", err)
 				}
@@ -632,7 +602,6 @@ func ensureMemberContainerPresent(ctx context.Context, d MemberDeps, m MemberCon
 			logger.Info("sandbox stopped with stale or missing hash, recreating",
 				"name", m.Name,
 				"currentHash", m.CurrentSpecHash,
-				"legacyAppliedHash", result.AppliedSpecHash,
 				"desiredHash", m.AppliedSpecHash)
 			if err := wb.Delete(ctx, m.Name); err != nil && !errors.Is(err, backend.ErrNotFound) {
 				return reconcile.Result{}, fmt.Errorf("delete stale sandbox: %w", err)
@@ -728,12 +697,9 @@ func ensureMemberContainerAbsent(ctx context.Context, d MemberDeps, m MemberCont
 	return reconcile.Result{}, nil
 }
 
-func memberRuntimeStale(result *backend.WorkerResult, m MemberContext, missingHashMeansStale bool) bool {
+func memberRuntimeStale(m MemberContext, missingHashMeansStale bool) bool {
 	if m.CurrentSpecHash != "" {
 		return m.SpecChanged
-	}
-	if result != nil && result.AppliedSpecHash != "" {
-		return result.AppliedSpecHash != m.AppliedSpecHash
 	}
 	return m.SpecChanged || missingHashMeansStale
 }
@@ -800,14 +766,30 @@ func createMemberContainer(ctx context.Context, d MemberDeps, m MemberContext, s
 		DeployMode:  m.DeployMode,
 		WorkersDeps: workerDeps,
 	}
-	if wb.Name() != "k8s" && wb.Name() != "sandbox" {
+	if wb.Name() == "docker" {
+		token, requeueAfter, err := projectInitialDockerWorkerToken(ctx, d, m)
+		if err != nil {
+			return reconcile.Result{}, err
+		}
+		state.RequeueAfter = minPositiveDuration(state.RequeueAfter, requeueAfter)
+		createReq.AuthToken = token
+		createReq.AuthTokenFile = backend.DefaultAuthTokenFile
+	} else if wb.Name() != "k8s" && wb.Name() != "sandbox" {
 		token, _, err := d.Provisioner.RequestSAToken(ctx, m.Name)
 		if err != nil {
 			logger.Error(err, "SA token request failed (non-fatal, worker auth will fail)")
 		}
 		createReq.AuthToken = token
 
-		if err := waitForScopedWorkerConfig(ctx, m.Name, workerEnv); err != nil {
+		configOwner := m.Name
+		configKey := "agents/" + configOwner + "/openclaw.json"
+		if backend.ResolveRuntime(m.Spec.Runtime, d.DefaultRuntime) == backend.RuntimeQwenPaw {
+			if m.RuntimeName != "" {
+				configOwner = m.RuntimeName
+			}
+			configKey = "agents/" + configOwner + "/runtime/runtime.yaml"
+		}
+		if err := waitForScopedWorkerConfig(ctx, m.Name, configKey, workerEnv); err != nil {
 			return reconcile.Result{}, fmt.Errorf("worker scoped storage config is not readable: %w", err)
 		}
 	}
@@ -821,7 +803,7 @@ func createMemberContainer(ctx context.Context, d MemberDeps, m MemberContext, s
 	return reconcile.Result{}, nil
 }
 
-func waitForScopedWorkerConfig(ctx context.Context, workerName string, workerEnv map[string]string) error {
+func waitForScopedWorkerConfig(ctx context.Context, workerName, key string, workerEnv map[string]string) error {
 	accessKey := strings.TrimSpace(workerEnv["AGENTTEAMS_FS_ACCESS_KEY"])
 	secretKey := strings.TrimSpace(workerEnv["AGENTTEAMS_FS_SECRET_KEY"])
 	if accessKey == "" || secretKey == "" {
@@ -847,7 +829,6 @@ func waitForScopedWorkerConfig(ctx context.Context, workerName string, workerEnv
 		StoragePrefix: storagePrefix,
 	})
 
-	key := "agents/" + workerName + "/openclaw.json"
 	var lastErr error
 	deadline := time.Now().Add(2 * time.Minute)
 	for {
@@ -888,8 +869,6 @@ func buildMemberWorkerEnv(ctx context.Context, d MemberDeps, m MemberContext, pr
 	}
 	logger := log.FromContext(ctx)
 	workerEnv := d.EnvBuilder.Build(m.RuntimeName, prov)
-	workerEnv["AGENTTEAMS_WORKER_CR_NAME"] = m.Name
-	// Legacy runtime scripts still read this fallback while AgentTeams env adoption is in progress.
 	workerEnv["AGENTTEAMS_WORKER_CR_NAME"] = m.Name
 	if m.ModelProviderInfo != nil && m.ModelProviderInfo.IntranetURL != "" {
 		workerEnv["AGENTTEAMS_AI_GATEWAY_URL"] = m.ModelProviderInfo.IntranetURL
@@ -1326,6 +1305,77 @@ func tokenRefreshJitter(key string) time.Duration {
 	h := fnv.New32a()
 	_, _ = h.Write([]byte(key))
 	return time.Duration(h.Sum32()%uint32(sandboxSetTokenRefreshJitterMax/time.Second)) * time.Second
+}
+
+func projectInitialDockerWorkerToken(ctx context.Context, d MemberDeps, m MemberContext) (string, time.Duration, error) {
+	projection, state, err := issueDockerWorkerToken(ctx, d, m)
+	if err != nil {
+		return "", 0, err
+	}
+	dockerTokenProjections.Store(sandboxSetTokenProjectionKey(m), state)
+	return projection.Token, time.Until(state.NextRefresh), nil
+}
+
+func refreshDockerWorkerToken(ctx context.Context, d MemberDeps, m MemberContext, wb backend.WorkerBackend) (time.Duration, string, error) {
+	projector, ok := wb.(backend.AuthTokenProjector)
+	if !ok {
+		return 0, "", fmt.Errorf("docker backend does not support auth token projection")
+	}
+	key := sandboxSetTokenProjectionKey(m)
+	now := time.Now()
+	if cached, ok := dockerTokenProjections.Load(key); ok {
+		state := cached.(sandboxSetTokenProjectionState)
+		if !state.NextRefresh.IsZero() && now.Before(state.NextRefresh) {
+			return time.Until(state.NextRefresh), "", nil
+		}
+	}
+
+	projection, nextState, err := issueDockerWorkerToken(ctx, d, m)
+	if err == nil {
+		err = projector.ProjectAuthToken(ctx, m.Name, projection.Token)
+	}
+	if err != nil {
+		if cached, ok := dockerTokenProjections.Load(key); ok {
+			state := cached.(sandboxSetTokenProjectionState)
+			message := fmt.Sprintf("Degraded: Docker worker token refresh failed; existing token is valid until %s and will retry in %s", state.Expiration.Format(time.RFC3339), sandboxSetTokenRetryAfter)
+			log.FromContext(ctx).Error(err, "Docker worker token refresh failed; keeping existing projected token",
+				"name", m.Name, "expiration", state.Expiration)
+			return sandboxSetTokenRetryAfter, message, nil
+		}
+		message := fmt.Sprintf("Degraded: Docker worker token refresh failed and token expiration is unknown; retrying in %s", sandboxSetTokenRetryAfter)
+		log.FromContext(ctx).Error(err, "Docker worker token refresh failed; existing projected token expiration is unknown", "name", m.Name)
+		return sandboxSetTokenRetryAfter, message, nil
+	}
+	dockerTokenProjections.Store(key, nextState)
+	return time.Until(nextState.NextRefresh), "", nil
+}
+
+func issueDockerWorkerToken(ctx context.Context, d MemberDeps, m MemberContext) (*service.SATokenProjection, sandboxSetTokenProjectionState, error) {
+	if d.Provisioner == nil {
+		return nil, sandboxSetTokenProjectionState{}, fmt.Errorf("Docker token projector requires worker provisioner")
+	}
+	expirationSeconds := backend.NormalizeAuthTokenExpirationSeconds(d.AuthTokenExpirationSeconds)
+	projection, err := d.Provisioner.ProjectSAToken(ctx, m.Name, expirationSeconds)
+	if err != nil {
+		return nil, sandboxSetTokenProjectionState{}, fmt.Errorf("request Docker worker token for %s: %w", m.Name, err)
+	}
+	if projection == nil || projection.Token == "" {
+		return nil, sandboxSetTokenProjectionState{}, fmt.Errorf("request Docker worker token for %s: empty token", m.Name)
+	}
+	now := time.Now()
+	issuedAt := projection.IssuedAt
+	if issuedAt.IsZero() {
+		issuedAt = now
+	}
+	expiresAt := projection.ExpirationTimestamp
+	if expiresAt.IsZero() {
+		expiresAt = issuedAt.Add(time.Duration(projection.ExpirationSeconds) * time.Second)
+	}
+	if !expiresAt.After(now) {
+		return nil, sandboxSetTokenProjectionState{}, fmt.Errorf("request Docker worker token for %s: invalid expiration %s", m.Name, expiresAt.Format(time.RFC3339))
+	}
+	nextRefresh := sandboxSetTokenNextRefresh(m, issuedAt, expiresAt)
+	return projection, sandboxSetTokenProjectionState{NextRefresh: nextRefresh, Expiration: expiresAt}, nil
 }
 
 func ensureWorkerDepsMountResources(ctx context.Context, d MemberDeps, m MemberContext, volume v1beta1.WorkerVolumeSpec, builtIn bool) error {
@@ -1890,13 +1940,12 @@ func ReconcileMemberExpose(ctx context.Context, d MemberDeps, m MemberContext, s
 }
 
 // ReconcileMemberDelete performs full infra/container/storage cleanup for a
-// member. Does NOT remove finalizers or touch the legacy Manager groupAllowFrom
-// / workers registry — those concerns belong to the owning reconciler because
-// they have different rules for standalone vs team contexts.
+// Worker. Finalizer removal remains the owning reconciler's responsibility.
 func ReconcileMemberDelete(ctx context.Context, d MemberDeps, m MemberContext) error {
 	logger := log.FromContext(ctx)
 	logger.Info("deleting member", "name", m.Name, "role", m.Role)
 	sandboxSetTokenProjections.Delete(sandboxSetTokenProjectionKey(m))
+	dockerTokenProjections.Delete(sandboxSetTokenProjectionKey(m))
 
 	if err := d.Provisioner.LeaveAllWorkerRooms(ctx, m.RuntimeName); err != nil {
 		logger.Error(err, "member leave-all-rooms failed (non-fatal)", "name", m.Name, "runtimeName", m.RuntimeName)
@@ -1908,10 +1957,9 @@ func ReconcileMemberDelete(ctx context.Context, d MemberDeps, m MemberContext) e
 		}
 	}
 
-	isTeamWorker := m.Role == RoleTeamWorker || m.Role == RoleTeamLeader
 	if err := d.Provisioner.DeprovisionWorker(ctx, service.WorkerDeprovisionRequest{
 		Name:         m.RuntimeName,
-		IsTeamWorker: isTeamWorker,
+		IsTeamWorker: false,
 		ExposedPorts: m.CurrentExposedPorts,
 		ExposeSpec:   m.Spec.Expose,
 	}); err != nil {
